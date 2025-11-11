@@ -14,23 +14,12 @@
 from __future__ import absolute_import
 from __future__ import division
 
-import os
-os.environ['KERAS_BACKEND'] = 'tensorflow'
-
 from datetime import datetime
-from keras import backend as K
 
 from MinutiaeNet_utils import *
 from CoarseNet_utils import *
 from CoarseNet_model import *
-
-
-
-os.environ["CUDA_VISIBLE_DEVICES"] = '0'
-
-config = K.tf.ConfigProto(gpu_options=K.tf.GPUOptions(allow_growth=True))
-sess = K.tf.Session(config=config)
-K.set_session(sess)
+from app_core.analyzer import MinutiaeAnalyzer
 
 # mode = 'inference'
 mode = 'deploy'
@@ -44,13 +33,25 @@ pretrain_dir = '../Models/CoarseNet.h5'
 output_dir = '../output_CoarseNet/'+datetime.now().strftime('%Y%m%d-%H%M%S')
 
 FineNet_dir = '../Models/FineNet.h5'
+USE_FINENET = True
 
 def main():
     if mode == 'deploy':
         output_dir = '../output_CoarseNet/deployResults/' +datetime.now().strftime('%Y%m%d-%H%M%S')
         logging = init_log(output_dir)
+        analyzer = MinutiaeAnalyzer(
+            coarse_model_path=pretrain_dir,
+            fine_model_path=FineNet_dir if USE_FINENET else None,
+            use_finenet=USE_FINENET,
+        )
         for i, folder in enumerate(deploy_set):
-            deploy_with_GT(folder, output_dir=output_dir, model_path=pretrain_dir, FineNet_path=FineNet_dir)
+            deploy_with_GT(
+                folder,
+                output_dir=output_dir,
+                model_path=pretrain_dir,
+                FineNet_path=FineNet_dir if USE_FINENET else None,
+                analyzer=analyzer,
+            )
             # evaluate_training(model_dir=pretrain_dir, test_set=folder, logging=logging)
     elif mode == 'inference':
         output_dir = '../output_CoarseNet/inferenceResults/' +datetime.now().strftime('%Y%m%d-%H%M%S')

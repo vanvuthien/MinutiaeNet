@@ -20,9 +20,11 @@ from CoarseNet_utils import *
 from scipy import misc, ndimage, signal, sparse, io
 import scipy.ndimage
 import cv2
+import numpy as np
 import sys,os
 sys.path.append(os.path.realpath('../FineNet'))
 from FineNet_model import FineNetmodel
+from app_core.analyzer import MinutiaeAnalyzer
 
 from keras.models import Model
 from keras.layers import Input
@@ -579,163 +581,76 @@ def fuse_minu_orientation(dir_map, mnt, mode=1,block_size=16):
     else:
         return
 
-def deploy_with_GT(deploy_set, output_dir, model_path, FineNet_path=None, set_name=None):
+def deploy_with_GT(deploy_set, output_dir, model_path, FineNet_path=None, set_name=None, analyzer=None):
     if set_name is None:
-        set_name = deploy_set.split('/')[-2]
+        set_name = os.path.basename(os.path.normpath(deploy_set))
 
-    # Read image and GT
     img_name, folder_name, img_size = get_maximum_img_size_and_names(deploy_set)
 
-    mkdir(output_dir + '/'+ set_name + '/')
+    mkdir(output_dir + '/' + set_name + '/')
     mkdir(output_dir + '/' + set_name + '/mnt_results/')
-    mkdir(output_dir + '/'+ set_name + '/seg_results/')
+    mkdir(output_dir + '/' + set_name + '/seg_results/')
     mkdir(output_dir + '/' + set_name + '/OF_results/')
 
     logging.info("Predicting %s:" % (set_name))
 
-    isHavingFineNet = False
-
-    main_net_model = CoarseNetmodel((None, None, 1), model_path, mode='deploy')
-
-    if isHavingFineNet == True:
-        # ====== Load FineNet to verify
-        model_FineNet = FineNetmodel(num_classes=2,
-                             pretrained_path=FineNet_path,
-                             input_shape=(224,224,3))
-
-        model_FineNet.compile(loss='categorical_crossentropy',
-                      optimizer=Adam(lr=0),
-                      metrics=['accuracy'])
+    if analyzer is None:
+        analyzer = MinutiaeAnalyzer(
+            coarse_model_path=model_path,
+            fine_model_path=FineNet_path,
+            use_finenet=FineNet_path is not None,
+        )
 
     time_c = []
-    ave_prf_nms=[]
-    for i, test in enumerate(
-            load_data((img_name, folder_name, img_size), tra_ori_model, rand=False, aug=0.0, batch_size=1)):
+    ave_prf_nms = []
+    data_iter = load_data((img_name, folder_name, img_size), tra_ori_model, rand=False, aug=0.0, batch_size=1)
 
-        print i, img_name[i]
+    for i, test in enumerate(data_iter):
         logging.info("%s %d / %d: %s" % (set_name, i + 1, len(img_name), img_name[i]))
+        image_path = os.path.join(deploy_set, 'img_files', img_name[i] + '.bmp')
+
         time_start = time()
-
-        image = misc.imread(deploy_set + 'img_files/' + img_name[i] + '.bmp', mode='L')# / 255.0
-        mask = misc.imread(deploy_set + 'seg_files/' + img_name[i] + '.bmp', mode='L') / 255.0
-
-        img_size = image.shape
-        img_size = np.array(img_size, dtype=np.int32) // 8 * 8
-        image = image[:img_size[0], :img_size[1]]
-        mask = mask[:img_size[0], :img_size[1]]
-
-
-        original_image = image.copy()
-
-
-        # Generate OF
-        texture_img = FastEnhanceTexture(image, sigma=2.5, show=False)
-        dir_map, fre_map = get_maps_STFT(texture_img, patch_size=64, block_size=16, preprocess=True)
-
-        image = np.reshape(image, [1, image.shape[0], image.shape[1], 1])
-
-        enh_img, enh_img_imag, enhance_img, ori_out_1, ori_out_2, seg_out, mnt_o_out, mnt_w_out, mnt_h_out, mnt_s_out \
-            = main_net_model.predict(image)
-
+        result = analyzer.analyse_image(image_path)
         time_afterconv = time()
 
-        # Use post processing to smooth image
-        round_seg = np.round(np.squeeze(seg_out))
-        seg_out = 1 - round_seg
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (10, 10))
-        seg_out = cv2.morphologyEx(seg_out, cv2.MORPH_CLOSE, kernel)
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
-        seg_out = cv2.morphologyEx(seg_out, cv2.MORPH_OPEN, kernel)
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-        seg_out = cv2.dilate(seg_out, kernel)
-
-        # If use mask from outside
-        # seg_out = cv2.resize(mask, dsize=(seg_out.shape[1], seg_out.shape[0]))
+        processed_image = result.processed_image
+        minutiae = result.minutiae
+        final_mask = result.segmentation_mask
+        orientation_map = result.orientation_map
 
         mnt_gt = label2mnt(test[7], test[4], test[5], test[6])
 
-        final_minutiae_score_threashold = 0.45
-        early_minutiae_thres = final_minutiae_score_threashold + 0.05
+        show_orientation_field(
+            processed_image,
+            orientation_map + np.pi,
+            mask=final_mask,
+            fname="%s/%s/OF_results/%s_OF.jpg" % (output_dir, set_name, img_name[i]),
+        )
 
+        time_afterpost = time_afterconv
 
-        # In cases of small amount of minutiae given, try adaptive threshold
-        while final_minutiae_score_threashold >= 0:
-            mnt = label2mnt(np.squeeze(mnt_s_out) * np.round(np.squeeze(seg_out)), mnt_w_out, mnt_h_out, mnt_o_out,
-                            thresh=early_minutiae_thres)
+        mnt_writer(
+            minutiae,
+            img_name[i],
+            np.array(processed_image.shape, dtype=np.int32),
+            "%s/%s/mnt_results/%s.mnt" % (output_dir, set_name, img_name[i]),
+        )
 
-            # Previous exp: 0.2
-            mnt_nms_1 = py_cpu_nms(mnt, 0.5)
-            mnt_nms_2 = nms(mnt)
-            # Make sure good result is given
-            if mnt_nms_1.shape[0] > 4 and mnt_nms_2.shape[0] > 4:
-                break
-            else:
-                final_minutiae_score_threashold = final_minutiae_score_threashold - 0.05
-                early_minutiae_thres = early_minutiae_thres - 0.05
-
-
-        mnt_nms = fuse_nms(mnt_nms_1, mnt_nms_2)
-
-        mnt_nms = mnt_nms[mnt_nms[:, 3] > early_minutiae_thres, :]
-        mnt_refined = []
-        if isHavingFineNet == True:
-            # ======= Verify using FineNet ============
-            patch_minu_radio = 22
-            if FineNet_path != None:
-                for idx_minu in range(mnt_nms.shape[0]):
-                    try:
-                        # Extract patch from image
-                        x_begin = int(mnt_nms[idx_minu, 1]) - patch_minu_radio
-                        y_begin = int(mnt_nms[idx_minu, 0]) - patch_minu_radio
-                        patch_minu = original_image[x_begin:x_begin + 2 * patch_minu_radio,
-                                     y_begin:y_begin + 2 * patch_minu_radio]
-
-                        patch_minu = cv2.resize(patch_minu, dsize=(224, 224), interpolation=cv2.INTER_NEAREST)
-
-                        ret = np.empty((patch_minu.shape[0], patch_minu.shape[1], 3), dtype=np.uint8)
-                        ret[:, :, 0] = patch_minu
-                        ret[:, :, 1] = patch_minu
-                        ret[:, :, 2] = patch_minu
-                        patch_minu = ret
-                        patch_minu = np.expand_dims(patch_minu, axis=0)
-
-                        # # Can use class as hard decision
-                        # # 0: minu  1: non-minu
-                        # [class_Minutiae] = np.argmax(model_FineNet.predict(patch_minu), axis=1)
-                        #
-                        # if class_Minutiae == 0:
-                        #     mnt_refined.append(mnt_nms[idx_minu,:])
-
-                        # Use soft decision: merge FineNet score with CoarseNet score
-                        [isMinutiaeProb] = model_FineNet.predict(patch_minu)
-                        isMinutiaeProb = isMinutiaeProb[0]
-                        # print isMinutiaeProb
-                        tmp_mnt = mnt_nms[idx_minu, :].copy()
-                        tmp_mnt[3] = (4*tmp_mnt[3] + isMinutiaeProb) / 5
-                        mnt_refined.append(tmp_mnt)
-
-                    except:
-                        mnt_refined.append(mnt_nms[idx_minu, :])
+        if mnt_gt is not None:
+            draw_minutiae_overlay_with_score(
+                processed_image,
+                minutiae,
+                mnt_gt[:, :3],
+                "%s/%s/%s_minu.jpg" % (output_dir, set_name, img_name[i]),
+                saveimage=True,
+            )
         else:
-            mnt_refined = mnt_nms
-
-        mnt_nms = np.array(mnt_refined)
-
-        if mnt_nms.shape[0] > 0:
-            mnt_nms = mnt_nms[mnt_nms[:, 3] > final_minutiae_score_threashold, :]
-
-        final_mask = ndimage.zoom(np.round(np.squeeze(seg_out)), [8, 8], order=0)
-
-        # Show the orientation
-        show_orientation_field(original_image, dir_map + np.pi, mask=final_mask,
-                               fname="%s/%s/OF_results/%s_OF.jpg" % (output_dir, set_name, img_name[i]))
-
-        fuse_minu_orientation(dir_map, mnt_nms, mode=3)
-
-        time_afterpost = time()
-        mnt_writer(mnt_nms, img_name[i], img_size, "%s/%s/mnt_results/%s.mnt" % (output_dir, set_name, img_name[i]))
-        draw_minutiae_overlay_with_score(image, mnt_nms, mnt_gt[:, :3], "%s/%s/%s_minu.jpg"%(output_dir, set_name, img_name[i]),saveimage=True)
-        # misc.imsave("%s/%s/%s_score.jpg"%(output_dir, set_name, img_name[i]), np.squeeze(mnt_s_out_upscale))
+            draw_minutiae(
+                processed_image,
+                minutiae,
+                "%s/%s/%s_minu.jpg" % (output_dir, set_name, img_name[i]),
+                saveimage=True,
+            )
 
         misc.imsave("%s/%s/seg_results/%s_seg.jpg" % (output_dir, set_name, img_name[i]), final_mask)
 
@@ -744,17 +659,20 @@ def deploy_with_GT(deploy_set, output_dir, model_path, FineNet_path=None, set_na
         logging.info(
             "load+conv: %.3fs, seg-postpro+nms: %.3f, draw: %.3f" % (time_c[-1][0], time_c[-1][1], time_c[-1][2]))
 
-        # Metrics calculating
-        p, r, f, l, o = metric_P_R_F(mnt_gt, mnt_nms)
-        ave_prf_nms.append([p, r, f, l, o])
-        print p,r,f
+        if mnt_gt is not None:
+            p, r, f, l, o = metric_P_R_F(mnt_gt, minutiae)
+            ave_prf_nms.append([p, r, f, l, o])
+            print(p, r, f)
 
-    time_c = np.mean(np.array(time_c), axis=0)
-    ave_prf_nms = np.mean(np.array(ave_prf_nms), 0)
-    print "Precision: %f\tRecall: %f\tF1-measure: %f" % (ave_prf_nms[0], ave_prf_nms[1], ave_prf_nms[2])
+    if len(time_c) > 0:
+        time_c = np.mean(np.array(time_c), axis=0)
+        logging.info(
+            "Average: load+conv: %.3fs, oir-select+seg-post+nms: %.3f, draw: %.3f" % (time_c[0], time_c[1], time_c[2]))
 
-    logging.info(
-        "Average: load+conv: %.3fs, oir-select+seg-post+nms: %.3f, draw: %.3f" % (time_c[0], time_c[1], time_c[2]))
+    if len(ave_prf_nms) > 0:
+        ave_prf_nms = np.mean(np.array(ave_prf_nms), 0)
+        print("Precision: %f	Recall: %f	F1-measure: %f" % (ave_prf_nms[0], ave_prf_nms[1], ave_prf_nms[2]))
+
     return
 
 def inference(deploy_set, output_dir, model_path, FineNet_path=None, set_name=None, file_ext='.bmp', isHavingFineNet = False):
